@@ -1,56 +1,68 @@
-// NumPy gives us doubles, but the grid travels to the GPU and back as floats. These functions convert between the two.
+// The CPU side of the compact number formats that are described in common.h.
 //
-// For a large grid, a plain loop can take as long as the copy to the GPU itself. One reason is that a normal write to
-// memory first loads the old contents into the cache, although we are about to overwrite them. The _mm_stream functions
-// skip that step and write directly to memory.
+// The loops are written so that the compiler can turn them into AVX2 instructions. What limits them is the speed of the
+// main memory, not the arithmetic, so they avoid every unnecessary memory access.
 
 #include "common.h"
 #include <emmintrin.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
-static __m128d absolute(__m128d x) { return _mm_andnot_pd(_mm_set1_pd(-0.0), x); }
+// Adding this number to a small double rounds it to an integer, whose bits then are the lowest bits of the sum.
+constexpr double ROUND_TO_INTEGER = 6755399441055744.0;   // 1.5 * 2^52
 
-static double larger_of(__m128d x) { return std::max(_mm_cvtsd_f64(x), _mm_cvtsd_f64(_mm_unpackhi_pd(x, x))); }
-
-double copy_and_max(double* out, const double* in, size_t n) {
-    __m128d largest = _mm_setzero_pd();
-    size_t i = 0;
-    for (; i + 2 <= n; i += 2) {
-        const __m128d x = _mm_loadu_pd(in + i);
-        largest = _mm_max_pd(largest, absolute(x));
-        _mm_stream_pd(out + i, x);
-    }
-    double result = larger_of(largest);
-    for (; i < n; ++i) result = std::max(result, std::fabs(out[i] = in[i]));
-    _mm_sfence();    // make sure that all writes have arrived before the GPU starts to copy
-    return result;
+static inline int64_t to_fixed_point(double x, double scale) {
+    const double sum = x * scale + ROUND_TO_INTEGER;
+    int64_t bits;
+    memcpy(&bits, &sum, sizeof bits);
+    return bits;
 }
 
-double copy_and_max(float* out, const double* in, size_t n) {
-    __m128d largest = _mm_setzero_pd();
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        const __m128d x = _mm_loadu_pd(in + i), y = _mm_loadu_pd(in + i + 2);
-        largest = _mm_max_pd(largest, _mm_max_pd(absolute(x), absolute(y)));
-        _mm_stream_ps(out + i, _mm_movelh_ps(_mm_cvtpd_ps(x), _mm_cvtpd_ps(y)));
+double encode_particles(void* piece, const double* in, size_t n) {
+    int32_t* out = (int32_t*)piece;
+    double largest = 0.0;
+#pragma omp simd reduction(max : largest)
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (int32_t)to_fixed_point(in[i], P_SCALE);
+        largest = std::max(largest, std::fabs(in[i]));
     }
-    double result = larger_of(largest);
-    for (; i < n; ++i) {
-        out[i] = (float)in[i];
-        result = std::max(result, std::fabs(in[i]));
-    }
-    _mm_sfence();
-    return result;
+    return largest;
 }
 
-void widen(double* out, const float* in, size_t n) {
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        const __m128 x = _mm_loadu_ps(in + i);
-        _mm_stream_pd(out + i, _mm_cvtps_pd(x));
-        _mm_stream_pd(out + i + 2, _mm_cvtps_pd(_mm_movehl_ps(x, x)));
+double encode_grid(void* piece, const double* in, size_t n) {
+    uint16_t* low = (uint16_t*)piece;
+    uint8_t* high = (uint8_t*)(low + PIECE);
+    double largest = 0.0;
+#pragma omp simd reduction(max : largest)
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t bits = to_fixed_point(in[i], GRID_SCALE);
+        low[i] = (uint16_t)bits;
+        high[i] = (uint8_t)(bits >> 16);
+        largest = std::max(largest, std::fabs(in[i]));
     }
-    for (; i < n; ++i) out[i] = in[i];
-    _mm_sfence();
+    return largest;
+}
+
+void decode_result(double* out, const void* piece, size_t n) {
+    const uint16_t* low = (const uint16_t*)piece;
+    const uint8_t* high = (const uint8_t*)(low + PIECE);
+    // A normal write to memory first loads the old contents into the cache, although we are about to overwrite them. We
+    // therefore decode into a small buffer, and copy that with _mm_stream_pd, which writes directly to memory.
+    constexpr size_t BLOCK = 512;
+    alignas(32) double block[BLOCK];
+    for (size_t begin = 0; begin < n; begin += BLOCK) {
+        const size_t count = std::min(BLOCK, n - begin);
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t code = low[begin + i] | (uint32_t)high[begin + i] << 16;
+            const uint32_t bits = (code >> 23) << 31 | (((code & 0x7fffff) << FLOAT24_DROPPED_BITS) + FLOAT24_BIAS);
+            float x;
+            memcpy(&x, &bits, sizeof x);
+            block[i] = x;
+        }
+        size_t i = 0;
+        for (; i + 2 <= count; i += 2) _mm_stream_pd(out + begin + i, _mm_load_pd(block + i));
+        for (; i < count; ++i) out[begin + i] = block[i];
+    }
+    _mm_sfence();    // make sure that all writes have arrived
 }

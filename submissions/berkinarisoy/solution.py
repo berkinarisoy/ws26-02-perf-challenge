@@ -1,6 +1,7 @@
 """Passes the NumPy arrays to our CUDA library, which build.sh compiles. The work happens in solver.cu."""
 import ctypes
 import os
+import weakref
 
 import numpy as np
 
@@ -12,6 +13,21 @@ _library.lf_solve.argtypes = [_pointer, _pointer, _pointer, _pointer,       # P,
                               _int, _int, _int, _int, _int,                 # N, D, H, W, steps
                               ctypes.c_double,                              # dt
                               _pointer, _pointer]                           # final_grid, energy (outputs)
+_library.lf_borrow_result.restype = _pointer
+_library.lf_borrow_result.argtypes = [ctypes.c_size_t]
+_library.lf_return_result.restype = None
+_library.lf_return_result.argtypes = [_pointer]
+
+
+def _result_array(H, W):
+    """An array in memory that belongs to the library, which reuses it when nobody needs the array any more."""
+    address = _library.lf_borrow_result(H * W)
+    if not address:
+        raise MemoryError("no memory for the result, see the [legacyflow] message above")
+    memory = np.frombuffer((ctypes.c_double * (H * W)).from_address(address), dtype=np.float64)
+    # Everything that is made from this array, like a slice, keeps `memory` alive. So this runs after the last use.
+    weakref.finalize(memory, _library.lf_return_result, address).atexit = False
+    return memory.reshape(H, W)
 
 
 def solve(P, M, grid, coords, steps, dt):
@@ -22,7 +38,7 @@ def solve(P, M, grid, coords, steps, dt):
     coords = np.ascontiguousarray(coords, dtype=np.int64)
     N, D = P.shape
     H, W = grid.shape
-    final_grid = np.empty((H, W), dtype=np.float64)
+    final_grid = _result_array(H, W)
     energy = np.empty(N, dtype=np.float64)
 
     status = _library.lf_solve(P.ctypes.data, M.ctypes.data, grid.ctypes.data, coords.ctypes.data,
