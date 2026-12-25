@@ -1,23 +1,24 @@
-// Called by solution.py: upload the inputs, run the three stages, download the results.
+// This is the part that Python calls. It sends the inputs to the GPU, starts the computation and collects the results.
 //
-// A kernel launch or an "Async" copy only joins a queue (a stream) and returns at once, so the CPU can go on. The grid is
-// uploaded through a second stream, while attention is running:
-//
-//   default stream   upload P -> attention ------------> scatter -> stencil -> download
-//   copy stream                  upload grid ----------^
-//
-// For large grids the copies cost most, so the grid travels as FP32, which halves its size.
+// For large grids, a good part of the time goes into copying data between the CPU and the GPU, so we try to keep both sides
+// busy. Starting a kernel or an asynchronous copy only puts it in a queue, and the CPU continues immediately. We use
+// this to upload the grid while the GPU is already computing the energies. We also send the grid in single precision,
+// which halves the amount of data.
+
 #include "common.h"
 #include <malloc.h>
 #include <algorithm>
 #include <cstdio>
 
-// FP32 keeps 7 digits. That is accurate enough for these sizes; larger inputs use FP64 for the grid and the weights.
+// Single precision has about 7 digits. For values up to these limits the rounding error stays well below the tolerance. If
+// the input contains larger values, we fall back to double precision for the grid upload and the attention weights.
 constexpr double LARGE_GRID = 4.0, LARGE_P = 16.0;
 
-constexpr size_t PIECE = 64 * 1024;    // numbers per copy
+constexpr size_t PIECE = 64 * 1024;
 
-// Uploads in pieces, so that the GPU copies one piece while the CPU prepares the next. Returns the largest |value|.
+// The CPU has to prepare the data before the GPU can copy it. By working in pieces, the GPU can already copy the first
+// piece while the CPU prepares the second. The function returns the largest absolute value, from which we later decide
+// whether single precision is enough.
 template <class T>
 static double upload(T* gpu, T* pinned, const double* cpu, size_t n, cudaStream_t stream) {
     double largest = 0.0;
@@ -29,7 +30,8 @@ static double upload(T* gpu, T* pinned, const double* cpu, size_t n, cudaStream_
     return largest;
 }
 
-// Downloads in up to 16 pieces and converts each one as soon as it has arrived. An event marks a point in a stream.
+// This is the same idea in the other direction. The events tell us when a piece has arrived, so that we can convert it
+// while the next one is still on its way.
 static void download(double* cpu, float* pinned, const float* gpu, size_t n) {
     static cudaEvent_t arrived[16] = {};
     const size_t piece = std::max(PIECE, (n / 16 + 64) / 64 * 64);    // a multiple of 64 keeps the pieces aligned
@@ -62,7 +64,7 @@ static void solve(const double* P_cpu, const double* M_cpu, const double* grid_c
         check(cudaEventCreate(&grid_ready), "create event");
     }
 
-    // Particles. (row, column) becomes one cell number.
+    // Upload the particles first, because the energies can be computed without the grid.
     double* P = P_buf.get<double>((size_t)N * D);
     double* M = M_buf.get<double>((size_t)D * D);
     int* cell = cell_buf.get<int>(N);
@@ -73,7 +75,7 @@ static void solve(const double* P_cpu, const double* M_cpu, const double* grid_c
     check(cudaMemcpyAsync(cell, cell_cpu, sizeof(int) * N, cudaMemcpyHostToDevice), "upload cells");
     const bool large_P = upload(P, P_pin.get<double>((size_t)N * D), P_cpu, (size_t)N * D, 0) > LARGE_P;
 
-    // Stage 1, while the grid is uploaded.
+    // Start computing the energies, and upload the grid through a second queue in the meantime.
     attention(P, M, N, D, large_P, energy);
     const size_t cells = (size_t)H * W;
     double* grid = grid_buf.get<double>(cells);
@@ -81,30 +83,32 @@ static void solve(const double* P_cpu, const double* M_cpu, const double* grid_c
     double* pinned = grid_pin.get<double>(cells);
     const bool large_grid = upload(small_grid, (float*)pinned, grid_cpu, cells, copy) > LARGE_GRID;
     if (large_grid) {
-        check(cudaStreamSynchronize(copy), "finish upload");    // `pinned` is about to be reused
+        // We only notice this after the upload, so the grid has to be sent again in double precision. The energies were
+        // computed with float weights, and next to such large values their error could matter, so we repeat them too.
+        check(cudaStreamSynchronize(copy), "finish upload");
         upload(grid, pinned, grid_cpu, cells, copy);
-        if (!large_P) attention(P, M, N, D, true, energy);      // again, with FP64 weights
+        if (!large_P) attention(P, M, N, D, true, energy);
     }
     check(cudaEventRecord(grid_ready, copy), "record event");
     check(cudaStreamWaitEvent(0, grid_ready, 0), "wait for grid");
 
-    // Stages 2 and 3, in FP64.
+    // The grid has arrived, so we can add the energies to it and run the time steps.
     const int blocks = (int)((cells + 255) / 256);
     if (!large_grid) k_convert<<<blocks, 256>>>(small_grid, grid, cells);
     scatter(grid, cell, energy, N);
     stencil(grid, H, W, steps, dt);
 
-    // Results.
     k_convert<<<blocks, 256>>>(grid, small_grid, cells);
     check(cudaGetLastError(), "launch k_convert");
     download(out_grid, (float*)pinned, small_grid, cells);
     check(cudaMemcpy(out_energy, energy, sizeof(double) * N, cudaMemcpyDeviceToHost), "download energy");
 }
 
-// C entry point for ctypes. Returns 0 on success.
+// Python calls this function through ctypes. It returns 0 if everything went well.
 extern "C" int lf_solve(const double* P, const double* M, const double* grid, const long long* coords, int N, int D, int H,
                         int W, int steps, double dt, double* out_grid, double* out_energy) {
-    // Let the C library keep freed memory: getting a fresh 8 MB output array from the system costs about 1 ms.
+    // By default, the C library returns large freed arrays to the operating system. Python allocates a new output array for
+    // every call, and getting that memory back can cost around 1 ms for a large grid, so we ask the library to keep it.
     static const bool once = mallopt(M_MMAP_THRESHOLD, 32 << 20) && mallopt(M_TRIM_THRESHOLD, 0x7fffffff);
     (void)once;
     try {

@@ -1,35 +1,43 @@
-// Stage 1: the energy of each particle.
+// This file computes the energy of every particle.
 //
-//   Q = P M * log2(e) / sqrt(D)            score(i, j) = Q[i] . P[j]
-//   energy[i] = |sum_j 2^score P[j]|^2 / (sum_j 2^score)^2
+// The energy of particle i comes from a weighted average of all particles, where the weight of particle j depends on how
+// well the two match. That match is the score Q[i] . P[j], with Q = P M / sqrt(D). Computing Q once at the start is the
+// biggest saving in the whole program, because every score then needs a single dot product instead of a double loop.
 //
-// Particle i is the "query", j the "key". The N x N scores are never stored. We walk over the keys in tiles and
-// keep three running values per query (online softmax):
+// There are N x N scores, and moving them all to memory and back would be slow, so we never store them. We go through
+// the particles j in small tiles, use the scores of a tile right away, and then forget them. For each particle i we only
+// carry along U, the weighted sum of the particles seen so far, and l, the sum of their weights.
 //
-//   m   reference score, close to the largest so far
-//   l   sum of 2^(score - m)
-//   U   sum of 2^(score - m) * P[j]
+// The difficulty is that the weights are exponentials, which overflow unless the largest score is subtracted first, and
+// we only know the largest score after seeing every tile. So we subtract m, roughly the largest score found so far. When
+// a later tile contains a much larger one, we raise m and multiply l and U by a single factor. That gives the same
+// result as if we had used the new m from the beginning.
 //
-// If a much larger score appears, m moves up, and multiplying l and U by 2^(old m - new m) corrects all old terms.
+// We work with powers of 2 instead of e because the GPU computes them faster. The constant log2(e) that this requires is
+// multiplied into Q. In the code below, particle i is called the query and particle j the key.
+
 #include "common.h"
 #include <cmath>
 
-// A block handles 64 queries. Its threads form 16 rows of 16, and each row owns 4 queries.
-// Inside a row, the 16 threads first split the keys of a tile, then split the features of U.
+// Each block takes care of 64 queries. We arrange its 256 threads in 16 rows, and every row is responsible for 4 of those
+// queries. While computing scores, the 16 threads of a row divide the keys of the tile among themselves. Afterwards, while
+// adding up U, they divide its features instead.
 constexpr int QUERIES = 64, ROW = 16, MY_QUERIES = 4;
 constexpr int THREADS = QUERIES / MY_QUERIES * ROW;
 
-// Keys per tile. With 128 features only 16 keys fit in shared memory (96 KB per block).
+// A tile normally holds 64 keys. With 128 features that would no longer fit in shared memory, so we use 16.
 template <int DP> constexpr int TILE_SIZE = DP == 128 ? 16 : 64;
 
-// Computes Q and stores Q and P in the order in which k_attention reads them. One thread per entry (i, d).
+// This kernel computes Q, and it also rearranges Q and P for the main kernel.
 //
-// Shared memory has 32 banks, and a warp is served in one go only if its 32 threads hit different banks, for example
-// 32 neighbouring numbers. The score loop reads one feature of many particles, so there the particles must be
-// neighbours: [group of particles][feature][particle in group]. The U loop reads many features of one particle, so it
-// gets P in the usual order. With both orders prepared here, k_attention loads a tile with a plain copy.
+// The rearranging matters because threads that access shared memory together are only served together if they touch
+// neighbouring numbers. Otherwise they have to queue. When we compute scores, neighbouring threads want the same feature
+// of different particles, so we store particles in groups and keep each feature of a group side by side. When we add up
+// U, they want different features of the same particle, which is the order P already has. We therefore keep P in both
+// orders, so that the main kernel can load a tile by simply copying it.
 //
-// DP is D rounded up to 32, 64 or 128, and N is rounded up to whole groups. The padding is zero.
+// We also round D up to 32, 64 or 128 (called DP) and fill the extra features with zeros, which do not change a dot
+// product.
 template <int DP, class Real>
 __global__ void k_prepare(const double* P, const double* M, int N, int D, int padded_N, double scale,
                           double* Q_grouped, double* P_grouped, Real* P_plain) {
@@ -47,7 +55,7 @@ __global__ void k_prepare(const double* P, const double* M, int N, int D, int pa
     P_plain[entry] = (Real)p;
 }
 
-// Combine one value from each thread of a row, using shuffles.
+// These combine one value from each of the 16 threads of a row, and every thread receives the result.
 __device__ double row_max(double x) {
     for (int k = ROW / 2; k > 0; k /= 2) x = fmax(x, __shfl_xor_sync(~0u, x, k));
     return x;
@@ -57,9 +65,11 @@ __device__ double row_sum(double x) {
     return x;
 }
 
-// Real is the type of the weights: float is fast, double is for inputs with large values. Scores are always double,
-// because the exponential magnifies their error. DP is fixed at compile time, so that the compiler can unroll the
-// small loops and keep the small arrays in registers.
+// The scores are always computed in double, because a small error in a score becomes a large one after the exponential.
+// The weights are less sensitive, so Real is normally float. We only switch to double when the inputs are large.
+//
+// DP is a template parameter so that the compiler knows the length of the small loops below. It can then unroll them and
+// keep the small arrays in registers, which the speed of this kernel depends on.
 template <int DP, class Real>
 __global__ void k_attention(const double* Q_grouped, const double* P_grouped, const Real* P_plain, int N, double* energy) {
     constexpr int TILE = TILE_SIZE<DP>, MY_KEYS = TILE / ROW, MY_DIMS = DP / ROW;
@@ -81,26 +91,27 @@ __global__ void k_attention(const double* Q_grouped, const double* P_grouped, co
     }
 
     for (int first_key = 0; first_key < N; first_key += TILE) {
-        // Load the tile.
         for (int e = me; e < TILE * DP; e += THREADS) {
             key_for_score[e] = P_grouped[(size_t)first_key * DP + e];
             key_for_sum[e] = P_plain[(size_t)first_key * DP + e];
         }
         __syncthreads();
 
-        // Scores: query . key. This thread computes 4 queries x MY_KEYS keys.
+        // Compute the scores between my 4 queries and my share of the keys.
         double s[MY_QUERIES][MY_KEYS] = {};
         for (int d = 0; d < DP; ++d)
             for (int b = 0; b < MY_KEYS; ++b)
                 for (int a = 0; a < MY_QUERIES; ++a)
                     s[a][b] += query[d * QUERIES + my_query + a] * key_for_score[d * TILE + b * ROW + col];
 
-        // Keys past the end get weight 2^-inf = 0. Then check whether m must move up (always, in the first tile).
+        // The last tile can contain padding instead of real particles. A score of -infinity gives it a weight of zero.
+        // We also check here whether a score has outgrown m. Being off by up to 8 is harmless, since the weights then stay
+        // below 2^8, and this tolerance means that m rarely has to change after the first tile.
         bool move_m = false;
         for (int b = 0; b < MY_KEYS; ++b)
             for (int a = 0; a < MY_QUERIES; ++a) {
                 if (first_key + b * ROW + col >= N) s[a][b] = -INFINITY;
-                move_m |= s[a][b] - m[a] > 8.0;                // up to 2^8 is harmless, so m rarely moves
+                move_m |= s[a][b] - m[a] > 8.0;
             }
         if (__any_sync(~0u, move_m)) {
             for (int a = 0; a < MY_QUERIES; ++a) {
@@ -114,7 +125,6 @@ __global__ void k_attention(const double* Q_grouped, const double* P_grouped, co
             }
         }
 
-        // Weights: 2^(score - m).
         Real weight[MY_QUERIES][MY_KEYS];
         for (int b = 0; b < MY_KEYS; ++b)
             for (int a = 0; a < MY_QUERIES; ++a) {
@@ -122,11 +132,12 @@ __global__ void k_attention(const double* Q_grouped, const double* P_grouped, co
                 l[a] += weight[a][b];
             }
 
-        // U += weight * key, for all keys of the tile and MY_DIMS features. The weight of key b * ROW + k is in a register
-        // of thread k of this row, and a shuffle fetches it. Summed as Real within the tile, as double across tiles.
+        // Add this tile to U. Each thread now handles a few features but needs the weights of all keys, and most of those
+        // were computed by the other threads of its row. A shuffle lets us read them directly from their registers. We
+        // add up the tile in the faster type first and only then add the result to the double total.
         Real tile_U[MY_QUERIES][MY_DIMS] = {};
-        const int row_start = me % 32 - col;                   // position of the row within the warp
-#pragma unroll    // needed so that weight[][] stays in registers
+        const int row_start = me % 32 - col;
+#pragma unroll    // without this the compiler moves weight[][] out of the registers
         for (int b = 0; b < MY_KEYS; ++b)
             for (int k = 0; k < ROW; ++k)
                 for (int a = 0; a < MY_QUERIES; ++a) {
@@ -136,10 +147,10 @@ __global__ void k_attention(const double* Q_grouped, const double* P_grouped, co
                 }
         for (int a = 0; a < MY_QUERIES; ++a)
             for (int c = 0; c < MY_DIMS; ++c) U[a][c] += tile_U[a][c];
-        __syncthreads();                                       // everyone is done with this tile
+        __syncthreads();    // the next tile overwrites this one, so everybody has to be done with it
     }
 
-    // Each thread has part of l and part of U: combine them over the row.
+    // So far every thread only knows its own part of l and U, so we add up the parts of each row to get the energy.
     for (int a = 0; a < MY_QUERIES; ++a) {
         double norm2 = 0.0;
         for (int c = 0; c < MY_DIMS; ++c) norm2 += U[a][c] * U[a][c];

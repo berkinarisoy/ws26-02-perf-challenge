@@ -1,14 +1,15 @@
-// Copies between NumPy arrays (FP64) and the arrays exchanged with the GPU.
+// NumPy gives us doubles, but the grid travels to the GPU and back as floats. These functions convert between the two.
 //
-// Large arrays do not fit in the CPU cache, so main memory is the limit. A normal store first READS the old contents of
-// the destination into the cache. A "stream" store writes straight to memory and saves that read. SSE2, which every
-// 64-bit x86 CPU has, handles two doubles at a time. `out` must be 16-byte aligned, as large allocations always are.
+// For a large grid, a plain loop can take as long as the copy to the GPU itself. One reason is that a normal write to
+// memory first loads the old contents into the cache, although we are about to overwrite them. The _mm_stream functions
+// skip that step and write directly to memory.
+
 #include "common.h"
 #include <emmintrin.h>
 #include <algorithm>
 #include <cmath>
 
-static __m128d absolute(__m128d x) { return _mm_andnot_pd(_mm_set1_pd(-0.0), x); }    // clear the sign bit
+static __m128d absolute(__m128d x) { return _mm_andnot_pd(_mm_set1_pd(-0.0), x); }
 
 static double larger_of(__m128d x) { return std::max(_mm_cvtsd_f64(x), _mm_cvtsd_f64(_mm_unpackhi_pd(x, x))); }
 
@@ -22,7 +23,7 @@ double copy_and_max(double* out, const double* in, size_t n) {
     }
     double result = larger_of(largest);
     for (; i < n; ++i) result = std::max(result, std::fabs(out[i] = in[i]));
-    _mm_sfence();    // stream stores are finished
+    _mm_sfence();    // make sure that all writes have arrived before the GPU starts to copy
     return result;
 }
 

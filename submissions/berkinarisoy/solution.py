@@ -1,4 +1,4 @@
-"""LegacyFlow solver: passes the NumPy arrays to the CUDA library that build.sh compiles (see solver.cu)."""
+"""Passes the NumPy arrays to our CUDA library, which build.sh compiles. The work happens in solver.cu."""
 import ctypes
 import os
 
@@ -15,7 +15,7 @@ _library.lf_solve.argtypes = [_pointer, _pointer, _pointer, _pointer,       # P,
 
 
 def solve(P, M, grid, coords, steps, dt):
-    # The library expects plain row-by-row arrays of exactly these types.
+    # The library reads the memory directly, so the arrays must have exactly these types and no gaps.
     P = np.ascontiguousarray(P, dtype=np.float64)
     M = np.ascontiguousarray(M, dtype=np.float64)
     grid = np.ascontiguousarray(grid, dtype=np.float64)
