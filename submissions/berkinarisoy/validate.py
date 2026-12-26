@@ -38,6 +38,17 @@ cases = {
     "grid too large for the compact format": random_case(2000, 64, 200, 300, 60, g=15.0),
     "everything large": random_case(1000, 64, 200, 300, 30, p=200.0, m=200.0, g=900.0),
 }
+# With more than 1024 particles, the scores come from the Tensor Cores. These cases have several chunks of keys.
+cases["many particles"] = random_case(9000, 64, 300, 200, 5)
+cases["many particles with 2 features"] = random_case(9000, 2, 128, 128, 0)
+# The next two must be detected and solved again in FP64: too many dominant keys, and scores that are small differences of
+# large numbers.
+cases["20 different particles"] = random_case(9000, 64, 100, 90, 5)
+cases["20 different particles"][0][:] = cases["20 different particles"][0][np.arange(9000) % 20]
+cases["scores with a large constant part"] = random_case(9000, 64, 100, 90, 5, p=0.8, m=0.25)
+P, M = cases["scores with a large constant part"][:2]
+P[:, 0], M[0, :], M[:, 0] = 4, 0, 0
+M[0, 0] = 60
 cases["zeros"] = [np.zeros_like(x) if k < 3 else x for k, x in enumerate(random_case(2000, 64, 100, 90, 10))]
 cases["identical particles"] = random_case(2000, 64, 100, 90, 10)
 cases["identical particles"][0][:] = cases["identical particles"][0][0]

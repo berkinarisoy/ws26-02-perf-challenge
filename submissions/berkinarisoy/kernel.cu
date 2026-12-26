@@ -4,11 +4,12 @@
 // (see transfer.h), and we keep both sides busy: starting a kernel or an asynchronous copy only puts it in a queue, and the
 // CPU continues immediately. This way the grid travels to the GPU while the GPU is already computing the energies.
 //
-// The compact formats and FP32 softmax weights are only accurate enough for inputs of ordinary size. solve_fast checks this
-// and gives up if it finds larger values. Then solve_precise repeats the work with FP64 numbers, which is slower.
+// The compact formats and the Tensor Cores are only accurate enough for inputs of ordinary size. solve_fast checks this and
+// gives up if it finds larger values. Then solve_precise repeats the work with FP64 numbers, which is slower.
 
 #include "stream.cuh"
 #include "transfer.h"
+#include <cuda_fp16.h>
 #include <omp.h>
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,226 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The energies of many particles, with scores from the Tensor Cores. The plan is the same as in stream.cuh:
+//
+//   Q = P M log2(e) / sqrt(D),   scores = Q P^T,   weights = 2^(score - level),   U = weights P,   energy[i] = |U[i] / l[i]|^2
+//
+// where l is the sum of the weights, and level can be any number that is close to the largest score of the query.
+//
+// Tensor Cores are units of the V100 that only multiply small matrices. They read FP16 numbers and add up the products in
+// FP32, about 8 times faster than the FP32 units and 16 times faster than the FP64 units. But an FP16 number has only 11
+// significant bits, which is far too few for the scores. We therefore need two corrections:
+//
+// 1. Correction products. Every number is split into two FP16 numbers: x = high + low, where high is x rounded to FP16 and
+//    low is the part that the rounding lost. The scores then become
+//
+//      Q P^T  =  Q_high P_low^T + Q_low P_high^T  +  Q_high P_high^T      (Q_low P_low^T is about 2^-24 Q P^T, so we drop it)
+//                '-------- corrections --------'     '---- main ----'
+//
+//    which is about as accurate as FP32. We get this sum from a single product: every row of Q is stored three times as
+//    (high, low, high), and every row of P as (low, high, high).
+//
+// 2. Dominant keys. A score is now off by about 3e-6, which is still too much for the few keys that have most of the weight.
+//    So the fast product leaves these keys out (their weight is 0), and k_tensor_energy adds them at the end in FP64.
+//    The errors of the many other keys are independent and mostly cancel out.
+//
+// The product for U uses the normal FP32 units. The Tensor Cores would save another 0.5 ms, but we measured that their sums
+// are slightly too small on average. This does not matter for a score, but U is a sum over thousands of keys, often with
+// equal signs, and there the errors add up: for particles with 2 features, the result was off by 2 times the tolerance.
+
+constexpr int TENSOR_SCORES_PER_THREAD = 32;
+constexpr int TENSOR_CHUNK = WARP * TENSOR_SCORES_PER_THREAD;
+constexpr int FEATURES_PER_THREAD = 8;
+constexpr int MAX_FEATURES = WARP * FEATURES_PER_THREAD;    // attention_tensor cannot handle more features per particle
+
+// A key is dominant if its score lies in the top 30% of the range between the average score and the best one. This adapts to
+// any size of P and M, and only a few keys qualify: for 10240 random particles about 100 per query. More keys are slower but more
+// accurate.
+constexpr float DOMINANT = 0.3f;
+constexpr int MAX_DOMINANT = 512;     // per query and lane. The longest list was 130 for N = 10240 and 240 for N = 40000
+// An error e in a score changes the weight of its key by the factor 2^e. For the keys that are not dominant, we therefore limit
+// e times the largest weight that such a key can have, compared with the best key. Random particles stay below 3e-6. It gets
+// larger if the scores are small differences of large numbers, because the errors grow with the large ones.
+constexpr double MAX_WEIGHT_ERROR = 1e-5;
+
+struct Dominant {
+    int key;
+    float score;    // the result of the Tensor Cores
+};
+// What a lane remembers about a query.
+struct Totals {
+    double l;       // sum of the weights
+    float level;    // largest score in the first chunk of the lane
+    float best;     // largest score so far
+    float limit;    // all keys with a larger score are in the list of dominant keys
+    int listed;     // number of dominant keys
+};
+
+// Splits every row of in[N][D] into its high and low parts. In out[N][3][D] the low part comes first for the keys and second
+// for the queries, so that the corrections are added up before the main product. This order matters: the corrections are
+// small, so the running sum is still small and little is rounded away. With the main product first, the error of the scores
+// was 2.7 times as large. Every thread splits one number.
+__global__ void k_split(const double* in, __half* out, int D, size_t n, bool is_key) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const __half high = __float2half_rn((float)in[i]);
+    const __half low = __float2half_rn((float)(in[i] - __half2float(high)));
+    __half* row = out + i / D * 3 * D + i % D;
+    row[0] = is_key ? low : high;
+    row[D] = is_key ? high : low;
+    row[2 * D] = high;
+}
+
+// Turns the scores of one chunk into weights 2^(score - level), and makes a list of the dominant keys.
+//
+//   Input          scores[N][keys] with keys <= TENSOR_CHUNK
+//   Output         the weights, in place of the scores. The weight of a dominant key is 0
+//                  totals[N] and dominant[N][MAX_DOMINANT], updated in place
+//   Launch         N blocks of one warp. Block i handles query i, and thread t the keys t, t + 32, t + 64, ...
+//   Shared memory  None. The threads agree on their places in the list with a ballot: every thread sees which of the 32
+//                  have found a dominant key, and counts those before itself.
+//   Precision      FP32, and FP64 for the sum. If a later chunk has scores far above the level, a weight can become infinite.
+//                  Then the energy is NaN, see k_tensor_energy.
+__global__ void k_tensor_weights(float* scores, int keys, int first_key, bool first_chunk, Totals* totals, Dominant* dominant) {
+    const int query = blockIdx.x, me = threadIdx.x;
+    float* row = scores + (size_t)query * keys;
+    const Totals old = totals[query];
+    float s[TENSOR_SCORES_PER_THREAD], best = first_chunk ? -INFINITY : old.best, sum = 0.0f;
+#pragma unroll
+    for (int b = 0; b < TENSOR_SCORES_PER_THREAD; ++b) {
+        const int key = b * WARP + me;
+        s[b] = key < keys ? row[key] : -INFINITY;
+        best = fmaxf(best, s[b]);
+        if (key < keys) sum += s[b];
+    }
+    best = warp_max(best);
+    const float average = warp_sum(sum) / keys;
+    const float limit = fmaxf(best - DOMINANT * (best - average), first_chunk ? -INFINITY : old.limit);
+    const float level = first_chunk ? best : old.level;
+    int listed = first_chunk ? 0 : old.listed;
+    double l = 0.0;
+#pragma unroll
+    for (int b = 0; b < TENSOR_SCORES_PER_THREAD; ++b) {
+        const int key = b * WARP + me;
+        const bool is_dominant = s[b] > limit;    // never true if all scores are equal
+        const float w = is_dominant ? 0.0f : exp2f(s[b] - level);
+        if (key < keys) row[key] = w;
+        l += w;
+        const unsigned finders = __ballot_sync(~0u, is_dominant);
+        const int place = listed + __popc(finders & ((1u << me) - 1));
+        if (is_dominant && place < MAX_DOMINANT) dominant[(size_t)query * MAX_DOMINANT + place] = {first_key + key, s[b]};
+        listed += __popc(finders);
+    }
+    l = warp_sum(l);
+    __syncwarp();    // all threads must have read the old totals
+    if (me == 0) totals[query] = {first_chunk ? l : old.l + l, level, best, limit, listed};
+}
+
+// Adds up the lanes and the dominant keys, and computes energy[i] = |U[i] / l[i]|^2.
+//
+//   Input          Q[N][D], P_code[N][D], and from each lane U[N][D], totals[N] and dominant[N][MAX_DOMINANT]. P_code is P in
+//                  the format of the upload. It has the same values in half the space, so more of it fits into the L2 cache
+//   Output         energy[N]. It is NaN if a list was too short, if a weight was infinite, or if the scores of the Tensor
+//                  Cores were not accurate enough, which we can tell from those of the dominant keys. Then solve_fast gives up.
+//   Launch         N blocks of one warp. Block i handles query i, and thread t the features t, t + 32, ...
+//   Registers      Every thread keeps its features of U and of the current key, up to 8 each. So a key is read only once,
+//                  although we need it for the score and then for U.
+//   Shared memory  None
+//   Precision      FP64
+__global__ void k_tensor_energy(const double* Q, const int* P_code, int N, int D, int lanes, const float* U, const Totals* totals,
+                                const Dominant* dominant, double* energy) {
+    const int i = blockIdx.x, me = threadIdx.x;
+    float best = -INFINITY, limit = -INFINITY;
+    for (int lane = 0; lane < lanes; ++lane) {
+        best = fmaxf(best, totals[(size_t)lane * N + i].best);
+        limit = fmaxf(limit, totals[(size_t)lane * N + i].limit);
+    }
+
+    double q[FEATURES_PER_THREAD], u[FEATURES_PER_THREAD], l = 0.0;
+#pragma unroll
+    for (int b = 0; b < FEATURES_PER_THREAD; ++b) {
+        const int d = b * WARP + me;
+        q[b] = d < D ? Q[(size_t)i * D + d] : 0.0;
+        u[b] = 0.0;
+    }
+    double worst_error = 0.0;
+    bool failed = false;
+    for (int lane = 0; lane < lanes; ++lane) {
+        const size_t row = (size_t)lane * N + i;
+        const Totals total = totals[row];
+        const double factor = exp2((double)total.level - best);
+        l += total.l * factor;
+#pragma unroll
+        for (int b = 0; b < FEATURES_PER_THREAD; ++b)
+            if (b * WARP + me < D) u[b] += U[row * D + b * WARP + me] * factor;
+
+        failed |= total.listed > MAX_DOMINANT;
+        for (int k = 0; k < min(total.listed, MAX_DOMINANT); ++k) {
+            const Dominant x = dominant[row * MAX_DOMINANT + k];
+            double p[FEATURES_PER_THREAD], score = 0.0;
+#pragma unroll
+            for (int b = 0; b < FEATURES_PER_THREAD; ++b) {
+                const int d = b * WARP + me;
+                p[b] = d < D ? P_code[(size_t)x.key * D + d] / P_SCALE : 0.0;
+            }
+#pragma unroll
+            for (int b = 0; b < FEATURES_PER_THREAD; ++b) score += q[b] * p[b];
+            score = warp_sum(score);
+            worst_error = fmax(worst_error, fabs(score - x.score));
+            const double w = exp2(score - best);
+            l += w;
+#pragma unroll
+            for (int b = 0; b < FEATURES_PER_THREAD; ++b) u[b] += w * p[b];
+        }
+    }
+    failed |= worst_error * exp2f(limit - best) > MAX_WEIGHT_ERROR;
+
+    double sum = 0.0;
+#pragma unroll
+    for (int b = 0; b < FEATURES_PER_THREAD; ++b) sum += u[b] * u[b];
+    sum = warp_sum(sum);
+    if (me == 0) energy[i] = failed ? NAN : sum / (l * l);
+}
+
+void attention_tensor(const double* P, const int* P_code, const double* M, int N, int D, double* energy) {
+    static Buffer P_float_buf{GPU}, P_split_buf{GPU}, Q_split_buf{GPU}, U_buf{GPU}, totals_buf{GPU}, dominant_buf{GPU};
+    const size_t features = (size_t)N * D;
+    const double* Q = multiply_by_M(P, M, N, D);
+    float* P_float = P_float_buf.get<float>(features);
+    __half *P_split = P_split_buf.get<__half>(3 * features), *Q_split = Q_split_buf.get<__half>(3 * features);
+    k_convert<<<blocks_of_256(features), 256>>>(P, P_float, features);
+    k_split<<<blocks_of_256(features), 256>>>(P, P_split, D, features, true);
+    k_split<<<blocks_of_256(features), 256>>>(Q, Q_split, D, features, false);
+
+    // These have one part for each lane.
+    float* U = U_buf.get<float>(LANES * features);
+    Totals* totals = totals_buf.get<Totals>((size_t)LANES * N);
+    Dominant* dominant = dominant_buf.get<Dominant>((size_t)LANES * N * MAX_DOMINANT);
+    const int chunks = (N + TENSOR_CHUNK - 1) / TENSOR_CHUNK;
+    // The chunks have nearly the same size. A last chunk with only a few keys would not have a useful average score, which
+    // k_tensor_weights needs to find the dominant keys. cuBLAS is faster if the sizes are multiples of 32.
+    auto chunk_begin = [&](int chunk) { return std::min(N, (int)(((long long)N * chunk / chunks + 31) / 32 * 32)); };
+    const float zero = 0.0f, one = 1.0f;
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int k = chunk % LANES, first_key = chunk_begin(chunk), keys = chunk_begin(chunk + 1) - first_key;
+        const bool first = chunk < LANES;
+        Lane& lane = open_lane(k);
+        float* scores = lane.scores_buf.get<float>((size_t)N * TENSOR_CHUNK);
+        // With FP16 inputs and an FP32 result, cuBLAS uses the Tensor Cores.
+        check_blas(cublasGemmEx(lane.blas, CUBLAS_OP_T, CUBLAS_OP_N, keys, N, 3 * D, &one, P_split + 3 * D * (size_t)first_key,
+                                CUDA_R_16F, 3 * D, Q_split, CUDA_R_16F, 3 * D, &zero, scores, CUDA_R_32F, keys,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        k_tensor_weights<<<N, WARP, 0, lane.stream>>>(scores, keys, first_key, first, totals + (size_t)k * N,
+                                                      dominant + (size_t)k * N * MAX_DOMINANT);
+        // U = weights P in the first chunk of the lane, and U += weights P afterwards.
+        check_blas(cublasSgemm(lane.blas, CUBLAS_OP_N, CUBLAS_OP_N, D, N, keys, &one, P_float + (size_t)first_key * D, D, scores,
+                               keys, first ? &zero : &one, U + k * features, D));
+    }
+    k_tensor_energy<<<N, WARP>>>(Q, P_code, N, D, std::min(LANES, chunks), U, totals, dominant, energy);
+    check(cudaGetLastError(), "launch attention kernels");
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The stencil: adds the energies to the grid and then runs the time steps.
@@ -268,7 +489,7 @@ constexpr int SLOTS_PER_THREAD = 2;      // pieces per CPU thread that can be on
 // is off by about 2^-29 / sqrt(3) * sqrt(2) * 512 = 8e-7. The tolerance of the energies is 1e-5.
 constexpr double SCORE_LIMIT = 512.0;
 
-// Up to this number of particles, FP64 softmax weights cost almost no time, so we take the extra accuracy.
+// Up to this number of particles, the FP64 version costs almost no time, so we take the extra accuracy.
 constexpr int FEW_PARTICLES = 1024;
 
 // The FP32 stencil reads neighbours with an error of up to 2^-24 times their size. If large positive and negative cells
@@ -439,7 +660,8 @@ static int* upload_cells(const Problem& p, cudaStream_t stream) {
     return cell;
 }
 
-// Returns false if the inputs are too large for the compact formats. The outputs are then not valid.
+// Returns false if the inputs are too large for the compact formats, or if attention_tensor was not accurate enough. The
+// outputs are then not valid.
 static bool solve_fast(const Problem& p, double* out_grid, double* out_energy) {
     static Buffer P_code_buf{GPU}, grid_code_buf{GPU};
     static cudaStream_t copy = nullptr;
@@ -476,8 +698,8 @@ static bool solve_fast(const Problem& p, double* out_grid, double* out_energy) {
     check(cudaEventRecord(particles_ready, copy), "record event");
     check(cudaStreamWaitEvent(0, particles_ready, 0), "wait for particles");
     k_decode_particles<<<blocks_of_256(features), 256>>>(P_code, P, features);
-    if (p.N <= FEW_PARTICLES) attention<double>(P, M, p.N, p.D, energy);
-    else attention<float>(P, M, p.N, p.D, energy);
+    if (p.N <= FEW_PARTICLES || p.D > MAX_FEATURES) attention(P, M, p.N, p.D, energy);
+    else attention_tensor(P, P_code, M, p.N, p.D, energy);
 
     if (upload(grid_code, PIECE_BYTES_24, p.grid, cells, copy, encode_grid) > GRID_LIMIT) return false;
     check(cudaEventRecord(grid_ready, copy), "record event");
@@ -496,7 +718,7 @@ static bool solve_fast(const Problem& p, double* out_grid, double* out_energy) {
         download(out_grid, grid_code, cells);
     }
     check(cudaMemcpy(out_energy, energy, sizeof(double) * p.N, cudaMemcpyDeviceToHost), "download energy");
-    return true;
+    return std::none_of(out_energy, out_energy + p.N, [](double e) { return std::isnan(e); });    // see k_tensor_energy
 }
 
 static void solve_precise(const Problem& p, double* out_grid, double* out_energy) {
@@ -510,7 +732,7 @@ static void solve_precise(const Problem& p, double* out_grid, double* out_energy
     check(cudaMemcpy(M, p.M, sizeof(double) * p.D * p.D, cudaMemcpyHostToDevice), "upload M");
     check(cudaMemcpy(grid, p.grid, sizeof(double) * cells, cudaMemcpyHostToDevice), "upload grid");
     const int* cell = upload_cells(p, 0);
-    attention<double>(P, M, p.N, p.D, energy);
+    attention(P, M, p.N, p.D, energy);
     scatter(grid, cell, energy, p.N);
 
     double grid_max = 0.0;

@@ -1,5 +1,7 @@
 #pragma once
-// This file computes the energy of every particle.
+// This file computes the energy of every particle in FP64. That is the version for few particles and for unusually large
+// inputs. attention_tensor in kernel.cu is the fast version for many particles. It follows the same plan and shares the
+// helpers in this file.
 //
 //   S[i, j] = P[i] M P[j]^T / sqrt(D),    A[i, :] = softmax(S[i, :]),    U = A P,    energy[i] = |U[i]|^2
 //
@@ -17,12 +19,7 @@
 // 2^(old m - new m). That gives the same result as if we had used the new m from the beginning.
 //
 // We use powers of 2 instead of e because the GPU computes them faster. The factor log2(e) that this requires is
-// multiplied into Q.
-//
-// Precision: a small error in a score becomes a large one after the exponential, so the scores are always FP64. The
-// weights and the products weight * P are less sensitive. Real is FP32 for them, unless the inputs are large or there are
-// only few particles. The rounding errors of an FP32 sum grow with its length, so only the sum over one chunk is FP32 and
-// the chunks are added up in FP64. We measured a relative error of the energies below 1e-6, and the tolerance is 1e-5.
+// multiplied into Q. A small error in a score becomes a large one after the exponential, which is why everything is FP64.
 
 #include "transfer.h"
 #include <cublas_v2.h>
@@ -32,14 +29,16 @@
 constexpr double LOG2_E = 1.4426950408889634;
 constexpr int WARP = 32;                 // threads that can exchange values directly
 constexpr int SCORES_PER_THREAD = 16;    // these stay in registers
-constexpr int CHUNK = WARP * SCORES_PER_THREAD;    // 1024 is equally fast but less accurate, 256 is slower
+constexpr int CHUNK = WARP * SCORES_PER_THREAD;
 
 // These combine one value from each thread of a warp, and every thread receives the result.
-__device__ double warp_max(double x) {
+template <class T>
+__device__ T warp_max(T x) {
     for (int k = WARP / 2; k > 0; k /= 2) x = fmax(x, __shfl_xor_sync(~0u, x, k));
     return x;
 }
-__device__ double warp_sum(double x) {
+template <class T>
+__device__ T warp_sum(T x) {
     for (int k = WARP / 2; k > 0; k /= 2) x += __shfl_xor_sync(~0u, x, k);
     return x;
 }
@@ -53,9 +52,7 @@ __device__ double warp_sum(double x) {
 //                  way they are read from memory only once.
 //   Shared memory  None. The threads of a warp can exchange values directly, so no __syncthreads is needed either.
 //   Boundary       The last chunk can have fewer keys. The missing ones get the score -infinity, so their weight is 0.
-//   Precision      score - m is computed in FP64. Only this small difference is rounded to Real.
-template <class Real>
-__global__ void k_weights(const double* scores, int keys, Real* weight, double* chunk_m, double* chunk_l) {
+__global__ void k_weights(const double* scores, int keys, double* weight, double* chunk_m, double* chunk_l) {
     const int query = blockIdx.x, me = threadIdx.x;
     const size_t row = (size_t)query * keys;
     double s[SCORES_PER_THREAD], m = -INFINITY, l = 0.0;
@@ -69,7 +66,7 @@ __global__ void k_weights(const double* scores, int keys, Real* weight, double* 
 #pragma unroll
     for (int b = 0; b < SCORES_PER_THREAD; ++b) {
         const int key = b * WARP + me;
-        const Real w = exp2((Real)(s[b] - m));
+        const double w = exp2(s[b] - m);
         if (key < keys) weight[row + key] = w;
         l += w;
     }
@@ -85,9 +82,7 @@ __global__ void k_weights(const double* scores, int keys, Real* weight, double* 
 //   Input          chunk_m[N], chunk_l[N], chunk_U[N][D]. With first_chunk, the totals do not contain anything yet.
 //   Output         m[N], l[N], U[N][D], updated in place
 //   Launch         N blocks of one warp. Block i handles query i, and thread t the features t, t + 32, ...
-//   Precision      FP64, because the errors of all chunks add up here.
-template <class Real>
-__global__ void k_add_chunk(const double* chunk_m, const double* chunk_l, const Real* chunk_U, int D, bool first_chunk,
+__global__ void k_add_chunk(const double* chunk_m, const double* chunk_l, const double* chunk_U, int D, bool first_chunk,
                             double* m, double* l, double* U) {
     const int i = blockIdx.x;
     const double old_m = first_chunk ? -INFINITY : m[i], old_l = first_chunk ? 0.0 : l[i];
@@ -130,10 +125,15 @@ static void multiply(cublasHandle_t blas, cublasOperation_t op, int rows, int co
     const double zero = 0.0;
     check_blas(cublasDgemm(blas, op, CUBLAS_OP_N, rows, columns, inner, &factor, A, lda, B, ldb, &zero, result, rows));
 }
-static void multiply(cublasHandle_t blas, cublasOperation_t op, int rows, int columns, int inner, float factor,
-                     const float* A, int lda, const float* B, int ldb, float* result) {
-    const float zero = 0.0f;
-    check_blas(cublasSgemm(blas, op, CUBLAS_OP_N, rows, columns, inner, &factor, A, lda, B, ldb, &zero, result, rows));
+
+// Q = P M log2(e) / sqrt(D), in the default queue.
+static double* multiply_by_M(const double* P, const double* M, int N, int D) {
+    static Buffer Q_buf{GPU};
+    static cublasHandle_t blas = nullptr;
+    if (!blas) check_blas(cublasCreate(&blas));
+    double* Q = Q_buf.get<double>((size_t)N * D);
+    multiply(blas, CUBLAS_OP_N, D, N, D, LOG2_E / std::sqrt((double)D), M, D, P, D, Q);
+    return Q;
 }
 
 // Several chunks are in progress at the same time, each in its own GPU queue with its own memory and its own totals.
@@ -145,52 +145,48 @@ struct Lane {
     double *U, *m, *l;    // the totals
 };
 constexpr int LANES = 3;
+static Lane& open_lane(int k) {
+    static Lane lanes[LANES];
+    Lane& lane = lanes[k];
+    if (!lane.blas) {
+        check(cudaStreamCreate(&lane.stream), "create stream");
+        check_blas(cublasCreate(&lane.blas));
+        check_blas(cublasSetStream(lane.blas, lane.stream));
+    }
+    return lane;
+}
 
 // The queues of the lanes are ordinary CUDA streams, and the caller's work is in the default stream 0. CUDA runs these in
 // the order in which they were started: the lanes begin after all earlier work in stream 0, and later work in stream 0
 // begins after the lanes.
-template <class Real>
 void attention(const double* P, const double* M, int N, int D, double* energy) {
-    static Buffer Q_buf{GPU}, P_buf{GPU};
-    static cublasHandle_t blas = nullptr;
-    static Lane lanes[LANES];
-    if (!blas) {
-        check_blas(cublasCreate(&blas));
-        for (Lane& lane : lanes) {
-            check(cudaStreamCreate(&lane.stream), "create stream");
-            check_blas(cublasCreate(&lane.blas));
-            check_blas(cublasSetStream(lane.blas, lane.stream));
-        }
-    }
     const size_t features = (size_t)N * D;
-    double* Q = Q_buf.get<double>(features);
-    Real* P_real = P_buf.get<Real>(features);
-    multiply(blas, CUBLAS_OP_N, D, N, D, LOG2_E / std::sqrt((double)D), M, D, P, D, Q);
-    k_convert<<<blocks_of_256(features), 256>>>(P, P_real, features);
-
+    const double* Q = multiply_by_M(P, M, N, D);
     const int chunks = (N + CHUNK - 1) / CHUNK;
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        Lane& lane = lanes[chunk % LANES];
+        Lane& lane = open_lane(chunk % LANES);
         const int first_key = chunk * CHUNK, keys = std::min(CHUNK, N - first_key);
-        const size_t offset = (size_t)first_key * D;
+        const double* key = P + (size_t)first_key * D;
         double* scores = lane.scores_buf.get<double>((size_t)N * CHUNK);
-        Real* weight = lane.weight_buf.get<Real>((size_t)N * CHUNK);
-        Real* chunk_U = lane.chunk_U_buf.get<Real>(features);
+        double* weight = lane.weight_buf.get<double>((size_t)N * CHUNK);
+        double* chunk_U = lane.chunk_U_buf.get<double>(features);
         double* sums = lane.sums_buf.get<double>(4 * (size_t)N);
         double *chunk_m = sums + 2 * (size_t)N, *chunk_l = sums + 3 * (size_t)N;
         lane.U = lane.U_buf.get<double>(features);
         lane.m = sums;
         lane.l = sums + N;
 
-        multiply(lane.blas, CUBLAS_OP_T, keys, N, D, 1.0, P + offset, D, Q, D, scores);
+        multiply(lane.blas, CUBLAS_OP_T, keys, N, D, 1.0, key, D, Q, D, scores);
         k_weights<<<N, WARP, 0, lane.stream>>>(scores, keys, weight, chunk_m, chunk_l);
-        multiply(lane.blas, CUBLAS_OP_N, D, N, keys, (Real)1, P_real + offset, D, weight, keys, chunk_U);
+        multiply(lane.blas, CUBLAS_OP_N, D, N, keys, 1.0, key, D, weight, keys, chunk_U);
         k_add_chunk<<<N, WARP, 0, lane.stream>>>(chunk_m, chunk_l, chunk_U, D, chunk < LANES, lane.m, lane.l, lane.U);
     }
     // The totals of the other lanes can be added in the same way as a chunk.
-    const Lane& total = lanes[0];
-    for (int k = 1; k < std::min(LANES, chunks); ++k)
-        k_add_chunk<<<N, WARP>>>(lanes[k].m, lanes[k].l, lanes[k].U, D, false, total.m, total.l, total.U);
+    const Lane& total = open_lane(0);
+    for (int k = 1; k < std::min(LANES, chunks); ++k) {
+        const Lane& lane = open_lane(k);
+        k_add_chunk<<<N, WARP>>>(lane.m, lane.l, lane.U, D, false, total.m, total.l, total.U);
+    }
     k_energy<<<N, WARP>>>(total.U, total.l, D, energy);
     check(cudaGetLastError(), "launch attention kernels");
 }
