@@ -38,13 +38,17 @@ cases = {
     "grid too large for the compact format": random_case(2000, 64, 200, 300, 60, g=15.0),
     "everything large": random_case(1000, 64, 200, 300, 30, p=200.0, m=200.0, g=900.0),
 }
-# With more than 1024 particles, the scores come from the Tensor Cores. These cases have several chunks of keys.
+# With more than 1024 particles, the Tensor Cores compute the energies.
 cases["many particles"] = random_case(9000, 64, 300, 200, 5)
 cases["many particles with 2 features"] = random_case(9000, 2, 128, 128, 0)
-# The next two must be detected and solved again in FP64: too many dominant keys, and scores that are small differences of
-# large numbers.
-cases["20 different particles"] = random_case(9000, 64, 100, 90, 5)
-cases["20 different particles"][0][:] = cases["20 different particles"][0][np.arange(9000) % 20]
+# In the next four, the errors of the keys do not cancel out. If they are too large, the check must detect it.
+for kinds in (3, 20, 400):
+    copies = np.minimum(kinds * np.random.default_rng(kinds).random(9000) ** 4, kinds - 1).astype(int)
+    cases[f"{kinds} different particles"] = random_case(9000, 64, 100, 90, 5)
+    cases[f"{kinds} different particles"][0][:] = cases[f"{kinds} different particles"][0][copies]
+cases["positive features"] = random_case(9000, 64, 100, 90, 5, p=0.2)
+np.abs(cases["positive features"][0], out=cases["positive features"][0])
+# This one must be solved again in FP64, because the scores are small differences of large numbers.
 cases["scores with a large constant part"] = random_case(9000, 64, 100, 90, 5, p=0.8, m=0.25)
 P, M = cases["scores with a large constant part"][:2]
 P[:, 0], M[0, :], M[:, 0] = 4, 0, 0
@@ -54,6 +58,13 @@ cases["identical particles"] = random_case(2000, 64, 100, 90, 10)
 cases["identical particles"][0][:] = cases["identical particles"][0][0]
 cases["all particles in one cell"] = random_case(2000, 64, 100, 90, 10)
 cases["all particles in one cell"][3][:] = [99, 89]
+# Grids that are computed in bands, and energies that go to a few cells: in the corners, next to each other, and on a small grid.
+cases["grid in bands"] = random_case(2000, 64, 1100, 1024, 45)
+cases["grid in bands, many steps"] = random_case(500, 64, 900, 1030, 170)
+for name, H, W, steps in (("few cells, large grid", 1200, 1100, 40), ("few cells, small grid", 150, 170, 7)):
+    cases[name] = random_case(2000, 64, H, W, steps)
+    cells = np.array([[0, 0], [H - 1, W - 1], [H // 2, 3], [H // 2 + 1, 5]])
+    cases[name][3][:] = cells[np.arange(2000) % 4]
 
 for name, case in cases.items():
     # The largest error in units of the allowed error, for the grid and for the energies. Both must be at most 1.

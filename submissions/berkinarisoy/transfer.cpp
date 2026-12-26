@@ -4,10 +4,36 @@
 // main memory, not the arithmetic, so they avoid every unnecessary memory access.
 
 #include "transfer.h"
-#include <emmintrin.h>
+#include <immintrin.h>
+#include <linux/mempolicy.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+
+// Computers with several processors, or several chips in one processor, have several memory nodes, each with its own
+// connection. Linux gives the arrays of the caller memory on the node on which the caller runs. If our pinned memory were
+// there too, reading the inputs and writing the results would compete for the same connection. So we ask for another node.
+// This is only a hint: with one node, or without the permission, we get ordinary pinned memory.
+void* allocate_pinned(size_t bytes) {
+    unsigned cpu = 0, node = 0;
+    unsigned long allowed = 0;
+    int old_policy = MPOL_DEFAULT;
+    unsigned long old_nodes = 0;
+    bool moved = false;
+    if (!syscall(SYS_getcpu, &cpu, &node, nullptr) &&
+        !syscall(SYS_get_mempolicy, nullptr, &allowed, 8 * sizeof allowed, 0, MPOL_F_MEMS_ALLOWED) &&
+        !syscall(SYS_get_mempolicy, &old_policy, &old_nodes, 8 * sizeof old_nodes, 0, 0)) {
+        const unsigned long others = allowed & ~(1ul << node), target = others & -others;
+        moved = target && !syscall(SYS_set_mempolicy, MPOL_PREFERRED, &target, 8 * sizeof target);
+    }
+    void* ptr = nullptr;
+    const cudaError_t error = cudaMallocHost(&ptr, bytes);
+    if (moved) syscall(SYS_set_mempolicy, old_policy, old_nodes ? &old_nodes : nullptr, old_nodes ? 8 * sizeof old_nodes : 0);
+    check(error, "allocate pinned memory");
+    return ptr;
+}
 
 // Adding this number to a small double rounds it to an integer, whose bits then are the lowest bits of the sum.
 constexpr double ROUND_TO_INTEGER = 6755399441055744.0;   // 1.5 * 2^52

@@ -9,6 +9,8 @@ inline void check(cudaError_t err, const char* what) {
     if (err != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
 }
 
+void* allocate_pinned(size_t bytes);    // in transfer.cpp, chooses the best place
+
 // Allocating memory takes longer than some of our kernels, so every buffer is kept and reused by the next call.
 // Pinned buffers live on the CPU side. The GPU can copy to and from them by itself while the CPU does something else.
 enum MemoryKind { GPU, PINNED };
@@ -23,7 +25,8 @@ struct Buffer {
             if (ptr) kind == GPU ? cudaFree(ptr) : cudaFreeHost(ptr);
             ptr = nullptr;
             bytes = 0;
-            check(kind == GPU ? cudaMalloc(&ptr, need) : cudaMallocHost(&ptr, need), "allocate memory");
+            if (kind == GPU) check(cudaMalloc(&ptr, need), "allocate GPU memory");
+            else ptr = allocate_pinned(need);
             bytes = need;
         }
         return (T*)ptr;
