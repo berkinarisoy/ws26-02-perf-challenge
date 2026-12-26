@@ -12,17 +12,17 @@
 #include <cmath>
 #include <cstring>
 
-// Computers with several processors, or several chips in one processor, have several memory nodes, each with its own
-// connection. Linux gives the arrays of the caller memory on the node on which the caller runs. If our pinned memory were
-// there too, reading the inputs and writing the results would compete for the same connection. So we ask for another node.
-// This is only a hint: with one node, or without the permission, we get ordinary pinned memory.
-void* allocate_pinned(size_t bytes) {
+// Computers with several processors have several memory nodes, each with its own connection. Linux gives the arrays of the
+// caller memory on the node on which the caller runs. If our pinned memory is there too, reading the inputs and writing the
+// results compete for the same connection. So with `far`, we ask for another node. This is only a hint: with one node, or
+// without the permission, we get ordinary pinned memory.
+void* allocate_pinned(size_t bytes, bool far) {
     unsigned cpu = 0, node = 0;
     unsigned long allowed = 0;
     int old_policy = MPOL_DEFAULT;
     unsigned long old_nodes = 0;
     bool moved = false;
-    if (!syscall(SYS_getcpu, &cpu, &node, nullptr) &&
+    if (far && !syscall(SYS_getcpu, &cpu, &node, nullptr) &&
         !syscall(SYS_get_mempolicy, nullptr, &allowed, 8 * sizeof allowed, 0, MPOL_F_MEMS_ALLOWED) &&
         !syscall(SYS_get_mempolicy, &old_policy, &old_nodes, 8 * sizeof old_nodes, 0, 0)) {
         const unsigned long others = allowed & ~(1ul << node), target = others & -others;

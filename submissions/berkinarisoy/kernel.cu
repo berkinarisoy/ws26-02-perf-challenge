@@ -938,7 +938,7 @@ static bool needs_compensation(int steps, double dt) { return steps > PLAIN_STEP
 template <class Encoder>
 static double upload(void* gpu, size_t piece_bytes, const double* cpu, size_t n, cudaStream_t stream, Encoder encode,
                      size_t first_piece, size_t end_piece, const std::function<void()>& meanwhile) {
-    static Buffer slots_buf{PINNED};
+    static Buffer slots_buf{PINNED_FAR};
     static cudaEvent_t arrived[HOST_THREADS * SLOTS_PER_THREAD] = {};
     char* slots = slots_buf.get<char>(HOST_THREADS * SLOTS_PER_THREAD * PIECE_BYTES_32);
     if (!arrived[0])
@@ -1002,20 +1002,32 @@ static void download(double* cpu, const char* gpu, size_t n) {
 // provide every page. For a large grid this takes several ms, so we reuse the memory of a result once Python has dropped
 // it. We also allocate some spare arrays in advance, because the caller may keep a few results. The memory is pinned, so
 // that the GPU can write into it. Only the memory is reused, every result is computed from scratch.
+//
+// On a fast link, results on the far memory node (see allocate_pinned) are faster, but only if no other program is busy there.
+// Otherwise they can be several times slower. So solve_fast measures the speed of its downloads, and if it is low, the next
+// calls use the near node. After NEAR_CALLS calls we try the far node again. On a slow link, we stay on the near node.
 struct ResultMemory {
     double* ptr;
     size_t count;
-    bool in_use;
+    bool far, in_use;
 };
 static std::vector<ResultMemory> result_pool;
-constexpr int NEW_RESULTS = 5;          // arrays that are allocated together, but only one if they are very large
+constexpr int NEW_RESULTS = 5;          // arrays that are allocated together on each node, but only one if they are very large
 constexpr size_t VERY_LARGE = 1 << 24;  // numbers in an array, 128 MB
 constexpr size_t LARGE_POOL = 32;       // from this number of arrays on, unused ones are freed before we allocate more
+constexpr int NEAR_CALLS = 20;
+static int near_calls = 0;              // calls that still have to use the near node
 
 static double* borrow_result(size_t count) {
-    ResultMemory* best = nullptr;    // the smallest unused array that is large enough
-    for (ResultMemory& r : result_pool)
-        if (!r.in_use && r.count >= count && (!best || r.count < best->count)) best = &r;
+    const bool far = near_calls == 0;
+    if (!far) --near_calls;
+    auto find = [&] {
+        ResultMemory* best = nullptr;    // the smallest unused array that is large enough
+        for (ResultMemory& r : result_pool)
+            if (!r.in_use && r.far == far && r.count >= count && (!best || r.count < best->count)) best = &r;
+        return best;
+    };
+    ResultMemory* best = find();
     if (!best) {
         if (result_pool.size() >= LARGE_POOL) {
             std::vector<ResultMemory> used;
@@ -1025,8 +1037,9 @@ static double* borrow_result(size_t count) {
             result_pool = used;
         }
         for (int k = 0; k < (count < VERY_LARGE ? NEW_RESULTS : 1); ++k)
-            result_pool.push_back({(double*)allocate_pinned(count * sizeof(double)), count, false});
-        best = &result_pool.back();
+            for (bool node : {true, false})
+                result_pool.push_back({(double*)allocate_pinned(count * sizeof(double), node), count, node, false});
+        best = find();
     }
     best->in_use = true;
     return best->ptr;
@@ -1034,11 +1047,15 @@ static double* borrow_result(size_t count) {
 
 // Decoding the compact format costs the CPU more time than a fast link saves. On such a link the GPU converts the result
 // to FP64 itself and writes it directly to the result array. The two PCIe cards of the cluster differ here (3.3 GB/s and
-// 13 GB/s), so we measure the speed once.
-constexpr double FAST_LINK = 8e9;    // bytes per second
-static bool link_is_fast(const void* gpu, double* pinned, size_t bytes) {
+// 13 GB/s), so we measure the speed once, with an unused result array on the near node.
+constexpr double FAST_LINK = 8e9;            // bytes per second
+constexpr size_t MEASURED_BYTES = 1 << 20;   // the time for less than this says little about the speed
+static bool link_is_fast(const void* gpu, double* out_grid, size_t bytes) {
     static double speed = 0.0;
-    if (speed == 0.0 && bytes >= (1 << 20)) {
+    if (speed == 0.0 && bytes >= MEASURED_BYTES) {
+        double* pinned = out_grid;
+        for (const ResultMemory& r : result_pool)
+            if (!r.far && !r.in_use && r.count * sizeof(double) >= bytes) pinned = r.ptr;
         check(cudaDeviceSynchronize(), "wait");
         for (int trial = 0; trial < 3; ++trial) {
             const double start = omp_get_wtime();
@@ -1141,12 +1158,13 @@ static bool solve_fast(const Problem& p, double* out_grid, double* out_energy) {
     static Buffer index_pinned_buf{PINNED}, inner_pinned_buf{PINNED};
     static cudaStream_t copy = nullptr, prepare = nullptr, down = nullptr, checking = nullptr;
     static cudaEvent_t particles_ready = nullptr, energies_ready = nullptr, grid_ready = nullptr;
-    static cudaEvent_t band_ready = nullptr, band_done = nullptr;
+    static cudaEvent_t band_ready = nullptr, band_done = nullptr, download_begin = nullptr, download_end = nullptr;
     if (!copy) {
         for (cudaStream_t* stream : {&copy, &down, &checking})
             check(cudaStreamCreateWithFlags(stream, cudaStreamNonBlocking), "create stream");
         check(cudaStreamCreateWithPriority(&prepare, cudaStreamNonBlocking, -1), "create stream");
-        for (cudaEvent_t* event : {&particles_ready, &energies_ready, &grid_ready, &band_ready, &band_done})
+        for (cudaEvent_t* event : {&particles_ready, &energies_ready, &grid_ready, &band_ready, &band_done, &download_begin,
+                                   &download_end})
             check(cudaEventCreate(event), "create event");
     }
     const size_t features = (size_t)p.N * p.D, cells = (size_t)p.H * p.W;
@@ -1170,6 +1188,7 @@ static bool solve_fast(const Problem& p, double* out_grid, double* out_energy) {
     const bool fast_link = link_is_fast(grid, out_grid, cells * sizeof(double)), compensate = needs_compensation(p.steps, p.dt);
     cudaStream_t queue = nullptr;    // of the last band
     const float* result = nullptr;
+    size_t measured_bytes = 0;       // of the last large download
     CheckInput to_check;
 
     // While the CPU threads encode and send one part of the input, one of them starts the GPU work for the part before it.
@@ -1212,7 +1231,12 @@ static bool solve_fast(const Problem& p, double* out_grid, double* out_energy) {
             const int first = rows.first % p.H, count = std::min(rows.count, p.H - first);
             const size_t offset = (size_t)first * p.W;
             const size_t bytes = (size_t)count * p.W * sizeof(double);
+            if (bytes >= MEASURED_BYTES) {
+                measured_bytes = bytes;
+                check(cudaEventRecord(download_begin, down), "record event");
+            }
             check(cudaMemcpyAsync(out_grid + offset, wide + offset, bytes, cudaMemcpyDeviceToHost, down), "download band");
+            if (bytes >= MEASURED_BYTES) check(cudaEventRecord(download_end, down), "record event");
             rows.first += count;
             rows.count -= count;
         }
@@ -1268,6 +1292,12 @@ static bool solve_fast(const Problem& p, double* out_grid, double* out_energy) {
     check(cudaMemcpy(out_energy, energy, sizeof(double) * p.N, cudaMemcpyDeviceToHost), "download energy");
     check(cudaStreamSynchronize(down), "wait for grid");
     check(cudaStreamSynchronize(checking), "wait for check");
+    if (!fast_link && cells * sizeof(double) >= MEASURED_BYTES) near_calls = NEAR_CALLS;
+    if (measured_bytes && near_calls == 0) {
+        float ms;
+        check(cudaEventElapsedTime(&ms, download_begin, download_end), "measure download");
+        if (measured_bytes < FAST_LINK * 1e-3 * ms) near_calls = NEAR_CALLS;
+    }
     if (std::any_of(out_energy, out_energy + p.N, [](double e) { return std::isnan(e); })) return false;
     if (exact && !check_passed(exact, out_energy, p.N)) return false;
 

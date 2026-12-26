@@ -8,7 +8,7 @@ A CUDA library for one Tesla V100, called from `solution.py` through ctypes. It 
 
 - **Attention.** `Q = P M / sqrt(D)` is computed once, so the scores are one matrix product `Q P^T`. For N > 1024, one kernel computes scores, softmax and `U` on the Tensor Cores, without storing the N × N scores. Every number is split into two FP16 numbers, and correction products make up for the rounding. The few keys that dominate the softmax are added in FP64. [Details](REVIEW.md#attention-kernelcu-streamcuh)
 - **Stencil.** Each block copies a 96 × 128 tile into shared memory, computes up to 16 steps there, and writes back only the cells that are still correct. Large grids are processed in bands, so upload, computation and download overlap. [Details](REVIEW.md#stencil-kernelcu)
-- **Transfers.** Four CPU threads pack the inputs into 24-bit and 32-bit numbers. The buffers and results are placed on the other memory node of the computer, so that reading and writing do not compete. On a fast link, the result comes back directly as FP64. [Details](REVIEW.md#transfers-transfercpp-kernelcu)
+- **Transfers.** Four CPU threads pack the inputs into 24-bit and 32-bit numbers. Upload buffers and results are placed on the other memory node of the computer, so that reading and writing do not compete, unless the library measures that other programs are busy there. On a fast link, the result comes back directly as FP64. [Details](REVIEW.md#transfers-transfercpp-kernelcu)
 - **Precision checks.** Some of the energies are computed again in FP64 in every call. If they differ, or if the inputs are too large for the compact formats, everything is solved again in FP64 from the original arrays. [Details](REVIEW.md#precision)
 
 | File | Content |

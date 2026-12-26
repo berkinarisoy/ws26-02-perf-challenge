@@ -135,7 +135,8 @@ next = c + 0.2 dt * (up + down + left + right + c * q(c²))        q(c²) = (0.0
 
 - **Upload.** Four CPU threads encode pieces of 65,536 numbers into small pinned buffers, which are reused as soon as the GPU has fetched them. The buffers stay in the CPU cache, which avoids a detour through main memory.
 - **Download.** Each piece is decoded as soon as it has arrived, and is written with non-temporal stores, so the CPU does not load the old contents of the result first.
-- **Memory nodes.** `slurm-cn01` has two memory nodes, each with its own connection. Linux puts the input arrays on the node of the program. If the pinned buffers and the results are there too, reading and writing compete for one connection. `allocate_pinned` asks Linux for another node. This reduces the time for sending a 2048 × 2048 grid to the GPU and back from 4.6 to 3.0 ms. It is only a hint, so on other computers nothing breaks.
+- **Memory nodes.** `slurm-cn01` has two memory nodes, each with its own connection. Linux puts the input arrays on the node of the program. If the upload buffers and the results are there too, reading and writing compete for one connection. `allocate_pinned` asks Linux for the other node. This reduces the time for sending a 2048 × 2048 grid to the GPU and back from 4.6 to 3.0 ms.
+- **Busy memory nodes.** `slurm-cn01` and `slurm-cn02` are the same computer, and jobs on `slurm-cn02` use the other memory node. If they are busy there, results on that node arrive at 3 to 4 GB/s instead of 13 GB/s. So the library measures the speed of its downloads. After a slow one, the next 20 results go to the node of the program, and then it tries the other node again.
 - **Link speed.** The two PCIe cards of `slurm-cn01` have different links: we measured 3.3 GB/s and 13 GB/s. Above 8 GB/s, decoding costs more than it saves, and the GPU writes FP64 numbers directly into the result. The library measures the speed once, on the first grid of at least 1 MB.
 - **Result memory.** The first write to new memory is slow, because the operating system has to provide every page. The library therefore owns the memory of the results, and reuses it once Python has dropped the array and all its slices. Only the memory is reused, and every result is computed from scratch.
 
@@ -181,7 +182,18 @@ The public cases are small, so we also measured three larger ones. We chose thei
 | N = 8192, D = 64, 2048 × 2048 cells, 40 steps, few hot cells | 10.4 | 4.7 | 8.5 |
 | Total | 28.2 | 14.9 | 27.2 |
 
-The last column was measured in the same run. With N = 10240 in the first workload, it takes 5.5 to 6.0 ms and the total is 15.2 to 16.4 ms, depending on what else runs on the computer. With much other load we saw up to 23 ms.
+The last column was measured in the same run. With N = 10240 in the first workload, it takes 5.5 to 6.0 ms, and the total is 15.2 to 16.5 ms.
+
+Other jobs on the computer matter too. The totals with N = 10240, while two jobs with 4 threads each went through large NumPy arrays on `slurm-cn02`:
+
+| Version | Quiet computer | Busy computer |
+|---|---|---|
+| Fast link | 16.3 | 20.5 |
+| Fast link, results always on the other memory node | 16.3 | 53 |
+| Fast link, everything on the memory node of the program | 18.7 | 19.1 |
+| Fast link, commit `e044c3a` | 30.7 | 31.1 |
+| Slow link | 29.8 | 30.7 |
+
 
 GPU time of the attention for N = 10240, D = 128:
 
@@ -213,7 +225,7 @@ GPU time of the attention for N = 10240, D = 128:
 |---|---|
 | Whole grid at once instead of bands, our previous version | 10.7 ms instead of 5.6 ms for the second workload, partly because of the memory nodes |
 | 192 × 128 tiles, updated in place | not faster |
-| Pinned memory on the node of the program | 5.2 ms instead of 3.7 ms for a 2048 × 2048 grid with few steps |
+| Pinned memory always on one of the two nodes | slower, or much slower on a busy computer, [see above](#timings) |
 | Download in FP32, converted by the CPU | faster in a separate test, but not in the solver |
 | Pieces of 131,072 numbers | slower |
 
