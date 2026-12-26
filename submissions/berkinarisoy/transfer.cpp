@@ -1,9 +1,9 @@
-// The CPU side of the compact number formats that are described in common.h.
+// The CPU side of the compact number formats that are described in transfer.h.
 //
 // The loops are written so that the compiler can turn them into AVX2 instructions. What limits them is the speed of the
 // main memory, not the arithmetic, so they avoid every unnecessary memory access.
 
-#include "common.h"
+#include "transfer.h"
 #include <emmintrin.h>
 #include <algorithm>
 #include <cmath>

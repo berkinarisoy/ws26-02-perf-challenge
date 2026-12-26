@@ -1,4 +1,4 @@
-"""Passes the NumPy arrays to our CUDA library, which build.sh compiles. The work happens in solver.cu."""
+"""Passes the NumPy arrays to our CUDA library, which build.sh compiles. The work happens in kernel.cu."""
 import ctypes
 import os
 import weakref

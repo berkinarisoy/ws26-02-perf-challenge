@@ -31,7 +31,7 @@ struct Buffer {
 };
 
 // Numbers cross the slow link between CPU and GPU in compact formats, in pieces of PIECE numbers. The CPU side of the
-// formats is in convert.cpp and the GPU side in solver.cu.
+// formats is in transfer.cpp and the GPU side in kernel.cu.
 //
 //   particles  32-bit integer, x * 2^28            for |x| < 8, error at most 2^-29 = 1.9e-9
 //   grid       24-bit integer, x * 2^22            for |x| < 2, error at most 2^-23 = 1.2e-7
@@ -55,14 +55,7 @@ constexpr double FLOAT24_LIMIT = 2147483648.0;   // 2^31
 // Most of our simple kernels handle one number per thread, in blocks of 256 threads.
 inline unsigned blocks_of_256(size_t n) { return (unsigned)((n + 255) / 256); }
 
-// convert.cpp. These run on the CPU. The encoders return the largest absolute value that they have seen.
+// transfer.cpp. These run on the CPU. The encoders return the largest absolute value that they have seen.
 double encode_particles(void* piece, const double* in, size_t n);
 double encode_grid(void* piece, const double* in, size_t n);
 void decode_result(double* out, const void* piece, size_t n);
-
-// attention.cu and stencil.cu. These start work on the GPU, and all their pointers refer to GPU memory. Real is the type
-// of the softmax weights, float or double.
-template <class Real> void attention(const double* P, const double* M, int N, int D, double* energy);
-void scatter(double* grid, const int* cell, const double* energy, int N);
-const float* stencil_fast(const double* grid, int H, int W, int steps, double dt);
-void stencil_precise(double* grid, int H, int W, int steps, double dt);

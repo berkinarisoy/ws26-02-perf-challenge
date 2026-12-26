@@ -1,3 +1,4 @@
+#pragma once
 // This file computes the energy of every particle.
 //
 //   S[i, j] = P[i] M P[j]^T / sqrt(D),    A[i, :] = softmax(S[i, :]),    U = A P,    energy[i] = |U[i]|^2
@@ -23,7 +24,7 @@
 // only few particles. The rounding errors of an FP32 sum grow with its length, so only the sum over one chunk is FP32 and
 // the chunks are added up in FP64. We measured a relative error of the energies below 1e-6, and the tolerance is 1e-5.
 
-#include "common.h"
+#include "transfer.h"
 #include <cublas_v2.h>
 #include <algorithm>
 #include <cmath>
@@ -193,5 +194,3 @@ void attention(const double* P, const double* M, int N, int D, double* energy) {
     k_energy<<<N, WARP>>>(total.U, total.l, D, energy);
     check(cudaGetLastError(), "launch attention kernels");
 }
-template void attention<float>(const double*, const double*, int, int, double*);
-template void attention<double>(const double*, const double*, int, int, double*);
